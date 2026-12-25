@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """
-KathaMargin — Sarvam AI API Smoke Test Script
-Tests all 6 Sarvam models required by KathaMargin using only the Python
-standard library (no extra pip installs needed):
+KathaMargin — Official Sarvam AI SDK (`sarvamai`) Smoke Test Script
 
-  1. sarvam-105b                 (POST /v2/chat/completions, reasoning + session affinity)
-  2. sarvam-105b-conversations   (POST /v2/chat/completions, low-latency voice replies)
-  3. sarvam-prism                (POST /v2/systemone, real-time intent routing)
-  4. bulbul:v4-flash             (POST /text-to-speech, expressive TTS -> .wav)
-  5. saaras:v4                   (POST /speech-to-text, codemix + keyterms ASR)
-  6. sarvam-vision-v1            (POST /doc-ai/v1/job/parse -> poll -> download markdown)
+Uses the official PyPI `sarvamai` SDK to test every Sarvam model required by
+KathaMargin:
+
+  0. models   client.chat_completion.list_models_v2()   (free auth check)
+  1. 105b     client.chat.completions_v2(...)           (sarvam-105b + reasoning + session_affinity)
+  2. conv     client.chat.completions_v2(...)           (sarvam-105b-conversations)
+  3. prism    client.decisions.create(...)              (sarvam-prism System-1 router)
+  4. tts      client.text_to_speech.convert(...)        (bulbul:v4-flash -> .wav)
+  5. stt      client.speech_to_text.transcribe(...)     (saaras:v4 codemix + keyterms)
+  6. vision   client.doc_ai.parse / get_status / get_download_url (sarvam-vision-v1)
+
+Setup:
+  copy .env.example .env             # add your SARVAM_API_KEY
+  pip install -r requirements-test.txt   (or use the project .venv)
 
 Usage:
-  cp .env.example .env           # add your SARVAM_API_KEY
-  python test_sarvam_api.py                      # runs core tests (skips Vision by default)
-  python test_sarvam_api.py --all                # runs all 6 tests including Vision (1-page sample PDF)
-  python test_sarvam_api.py --only prism,105b    # run specific tests only
-  python test_sarvam_api.py --skip-tts           # save TTS credits
-  python test_sarvam_api.py --test-cache         # verify x-session-affinity prompt caching
-  python test_sarvam_api.py --doc paper.pdf      # parse your own PDF/image with Sarvam Vision
-  python test_sarvam_api.py --audio clip.wav     # transcribe your own audio with Saaras v4
+  python test_sarvam_api.py                       # runs models,105b,conv,prism,tts,stt
+  python test_sarvam_api.py --all                 # includes Vision (1-page sample PDF, ~Rs 0.50)
+  python test_sarvam_api.py --only models,prism   # run specific tests only
+  python test_sarvam_api.py --skip-tts            # save TTS credits
+  python test_sarvam_api.py --test-cache          # verify session_affinity prompt caching
+  python test_sarvam_api.py --doc paper.pdf       # parse your own PDF/image with Sarvam Vision
+  python test_sarvam_api.py --audio clip.wav      # transcribe your own audio with Saaras v4
 """
 
 from __future__ import annotations
@@ -32,37 +37,20 @@ import mimetypes
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
+from dotenv import load_dotenv
+from sarvamai import SarvamAI
+from sarvamai.core.api_error import ApiError
+
 
 ROOT_DIR = Path(__file__).resolve().parent
-
-
-# ---------------------------------------------------------------------------
-# Minimal .env loader (no python-dotenv dependency required)
-# ---------------------------------------------------------------------------
-def load_dotenv(env_path: Path) -> None:
-    if not env_path.exists():
-        return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if (val.startswith('"') and val.endswith('"')) or (
-            val.startswith("'") and val.endswith("'")
-        ):
-            val = val[1:-1]
-        if key and key not in os.environ:
-            os.environ[key] = val
+ALL_KEYS = ["models", "105b", "conv", "prism", "tts", "stt", "vision"]
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -72,112 +60,22 @@ def env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-# ---------------------------------------------------------------------------
-# HTTP helpers (stdlib urllib)
-# ---------------------------------------------------------------------------
-class APIError(RuntimeError):
-    def __init__(self, status: int, body: str, url: str) -> None:
-        self.status = status
-        self.body = body
-        self.url = url
-        hint = ""
-        if status == 401:
-            hint = " (Check SARVAM_API_KEY in .env)"
-        elif status == 402:
-            hint = " (Insufficient credits — check dashboard.sarvam.ai Settings -> Billing)"
-        elif status == 429:
-            hint = " (Rate limited — wait a moment and retry)"
-        super().__init__(f"HTTP {status} from {url}{hint}: {body[:600]}")
+def preview(text: str | None, limit: int = 150) -> str:
+    clean = " ".join((text or "").split())
+    return clean if len(clean) <= limit else clean[: limit - 3] + "..."
 
 
-def http_json(
-    method: str,
-    url: str,
-    headers: dict[str, str],
-    payload: dict[str, Any] | None = None,
-    timeout: float = 60.0,
-) -> tuple[dict[str, Any], float]:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req_headers = dict(headers)
-    if data is not None:
-        req_headers.setdefault("Content-Type", "application/json")
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return json.loads(raw) if raw else {}, elapsed_ms
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise APIError(exc.code, body, url) from exc
-
-
-def http_bytes(
-    method: str,
-    url: str,
-    headers: dict[str, str] | None = None,
-    timeout: float = 60.0,
-) -> tuple[bytes, float]:
-    req = urllib.request.Request(url, headers=headers or {}, method=method)
-    t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return raw, elapsed_ms
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise APIError(exc.code, body, url) from exc
-
-
-def encode_multipart(
-    fields: list[tuple[str, str]],
-    files: list[tuple[str, str, bytes, str]],
-) -> tuple[bytes, str]:
-    boundary = f"----KathaMargin{uuid.uuid4().hex}"
-    chunks: list[bytes] = []
-    for name, value in fields:
-        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
-        chunks.append(
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8")
-        )
-        chunks.append(f"{value}\r\n".encode("utf-8"))
-    for name, filename, content, content_type in files:
-        chunks.append(f"--{boundary}\r\n".encode("utf-8"))
-        chunks.append(
-            f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'.encode(
-                "utf-8"
-            )
-        )
-        chunks.append(f"Content-Type: {content_type}\r\n\r\n".encode("utf-8"))
-        chunks.append(content)
-        chunks.append(b"\r\n")
-    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(chunks)
-    return body, f"multipart/form-data; boundary={boundary}"
-
-
-def http_multipart(
-    url: str,
-    headers: dict[str, str],
-    fields: list[tuple[str, str]],
-    files: list[tuple[str, str, bytes, str]],
-    timeout: float = 90.0,
-) -> tuple[dict[str, Any], float]:
-    body, content_type = encode_multipart(fields, files)
-    req_headers = dict(headers)
-    req_headers["Content-Type"] = content_type
-    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
-    t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            return json.loads(raw) if raw else {}, elapsed_ms
-    except urllib.error.HTTPError as exc:
-        body_text = exc.read().decode("utf-8", errors="replace")
-        raise APIError(exc.code, body_text, url) from exc
+def format_api_error(exc: ApiError) -> str:
+    code = getattr(exc, "status_code", None)
+    hint = ""
+    if code == 401:
+        hint = " (Check SARVAM_API_KEY in .env)"
+    elif code == 402:
+        hint = " (Insufficient credits — check dashboard.sarvam.ai Settings -> Billing)"
+    elif code == 429:
+        hint = " (Rate limited — wait a moment and retry)"
+    body = getattr(exc, "body", exc)
+    return f"HTTP {code}{hint}: {str(body)[:500]}"
 
 
 # ---------------------------------------------------------------------------
@@ -233,13 +131,9 @@ def build_sample_pdf(out_path: Path) -> Path:
     return out_path
 
 
-# ---------------------------------------------------------------------------
-# Test runner state
-# ---------------------------------------------------------------------------
 @dataclass
 class TestConfig:
     api_key: str
-    base_url: str
     llm_model: str
     conv_model: str
     prism_model: str
@@ -256,10 +150,6 @@ class TestConfig:
     audio_path: Path | None
     session_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
-    @property
-    def auth_headers(self) -> dict[str, str]:
-        return {"api-subscription-key": self.api_key}
-
 
 @dataclass
 class TestResult:
@@ -269,19 +159,23 @@ class TestResult:
     detail: str = ""
 
 
-def preview(text: str | None, limit: int = 160) -> str:
-    clean = " ".join((text or "").split())
-    if len(clean) <= limit:
-        return clean
-    return clean[: limit - 3] + "..."
+# ---------------------------------------------------------------------------
+# Individual official-SDK tests
+# ---------------------------------------------------------------------------
+def test_models(client: SarvamAI, _cfg: TestConfig) -> TestResult:
+    t0 = time.perf_counter()
+    resp = client.chat_completion.list_models_v2()
+    ms = (time.perf_counter() - t0) * 1000.0
+    ids = [m.id for m in (resp.data or [])]
+    return TestResult(
+        name="list_models_v2",
+        status="PASS",
+        latency_ms=ms,
+        detail=f"{len(ids)} models available: {', '.join(ids[:8])}{'...' if len(ids) > 8 else ''}",
+    )
 
 
-# ---------------------------------------------------------------------------
-# Individual API tests
-# ---------------------------------------------------------------------------
-def test_105b(cfg: TestConfig) -> TestResult:
-    url = f"{cfg.base_url}/v2/chat/completions"
-    headers = {**cfg.auth_headers, "x-session-affinity": cfg.session_id}
+def test_105b(client: SarvamAI, cfg: TestConfig) -> TestResult:
     doc_prefix = (
         "Document Excerpt:\n"
         "Scaled Dot-Product Attention computes Attention(Q, K, V) = softmax(QK^T / sqrt(d_k)) V. "
@@ -289,39 +183,41 @@ def test_105b(cfg: TestConfig) -> TestResult:
         "into regions with extremely small gradients.\n\n"
         "Role: Generate two short punchy debate lines between Host A (Author) and Host B (Reviewer #2)."
     )
-    messages = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": doc_prefix},
         {"role": "user", "content": "Debate why sqrt(d_k) scaling is needed in 2 short lines."},
     ]
-    payload = {
-        "model": cfg.llm_model,
-        "messages": messages,
-        "reasoning_effort": "low",
-        "max_tokens": cfg.max_tokens,
-    }
-    data, ms = http_json("POST", url, headers, payload, timeout=60.0)
-    choice = (data.get("choices") or [{}])[0]
-    msg = choice.get("message") or {}
-    content = msg.get("content") or ""
-    usage = data.get("usage") or {}
+
+    t0 = time.perf_counter()
+    resp = client.chat.completions_v2(
+        model=cfg.llm_model,
+        messages=messages,
+        session_affinity=cfg.session_id,
+        reasoning_effort="low",
+        max_tokens=cfg.max_tokens,
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    content = (resp.choices[0].message.content or "") if resp.choices else ""
+    usage = resp.usage.model_dump() if getattr(resp, "usage", None) else {}
     cached_note = ""
 
     if cfg.test_cache:
-        # Second turn shares the exact same system prefix + session affinity header
-        payload2 = {
-            "model": cfg.llm_model,
-            "messages": messages
+        t1 = time.perf_counter()
+        resp2 = client.chat.completions_v2(
+            model=cfg.llm_model,
+            messages=messages
             + [
                 {"role": "assistant", "content": content},
                 {"role": "user", "content": "Now give one Tanglish takeaway line."},
             ],
-            "reasoning_effort": "low",
-            "max_tokens": cfg.max_tokens,
-        }
-        data2, ms2 = http_json("POST", url, headers, payload2, timeout=60.0)
-        usage2 = data2.get("usage") or {}
-        prompt_details = usage2.get("prompt_tokens_details") or {}
-        cached_tokens = prompt_details.get("cached_tokens", usage2.get("cached_tokens"))
+            session_affinity=cfg.session_id,
+            reasoning_effort="low",
+            max_tokens=cfg.max_tokens,
+        )
+        ms2 = (time.perf_counter() - t1) * 1000.0
+        usage2 = resp2.usage.model_dump() if getattr(resp2, "usage", None) else {}
+        details2 = usage2.get("prompt_tokens_details") or {}
+        cached_tokens = details2.get("cached_tokens", usage2.get("cached_tokens"))
         cached_note = f" | cache_turn2={ms2:.0f}ms cached_tokens={cached_tokens}"
 
     return TestResult(
@@ -335,11 +231,11 @@ def test_105b(cfg: TestConfig) -> TestResult:
     )
 
 
-def test_conversations(cfg: TestConfig) -> TestResult:
-    url = f"{cfg.base_url}/v2/chat/completions"
-    payload = {
-        "model": cfg.conv_model,
-        "messages": [
+def test_conversations(client: SarvamAI, cfg: TestConfig) -> TestResult:
+    t0 = time.perf_counter()
+    resp = client.chat.completions_v2(
+        model=cfg.conv_model,
+        messages=[
             {
                 "role": "system",
                 "content": "You are KathaMargin's quick spoken doubt assistant. Reply in 1 short sentence.",
@@ -349,11 +245,11 @@ def test_conversations(cfg: TestConfig) -> TestResult:
                 "content": "Why do we divide QK^T by sqrt(d_k) before softmax?",
             },
         ],
-        "max_tokens": 200,
-    }
-    data, ms = http_json("POST", url, cfg.auth_headers, payload, timeout=30.0)
-    choice = (data.get("choices") or [{}])[0]
-    content = (choice.get("message") or {}).get("content") or ""
+        session_affinity=cfg.session_id,
+        max_tokens=200,
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    content = (resp.choices[0].message.content or "") if resp.choices else ""
     return TestResult(
         name=cfg.conv_model,
         status="PASS",
@@ -362,15 +258,15 @@ def test_conversations(cfg: TestConfig) -> TestResult:
     )
 
 
-def test_prism(cfg: TestConfig) -> TestResult:
-    url = f"{cfg.base_url}/v2/systemone"
-    payload = {
-        "model": cfg.prism_model,
-        "state": (
+def test_prism(client: SarvamAI, cfg: TestConfig) -> TestResult:
+    t0 = time.perf_counter()
+    resp = client.decisions.create(
+        model=cfg.prism_model,
+        state=(
             "Context: Reading 'Attention Is All You Need', Section 3.2.1 Scaled Dot-Product Attention.\n"
             "User voice interruption: 'Wait, draw how Q, K, and V multiply into attention weights in 3D!'"
         ),
-        "questions": {
+        questions={
             "route": {
                 "type": "choice",
                 "instructions": "Which KathaMargin pipeline should handle this user interruption?",
@@ -386,47 +282,53 @@ def test_prism(cfg: TestConfig) -> TestResult:
                 "instructions": "Does the user explicitly or implicitly ask for a visual diagram?",
             },
         },
-    }
-    data, ms = http_json("POST", url, cfg.auth_headers, payload, timeout=20.0)
-    answers = data.get("answers") or {}
-    route_ans = answers.get("route") or {}
-    visual_ans = answers.get("needs_visual") or {}
+    )
+    ms = (time.perf_counter() - t0) * 1000.0
+    route_ans = resp.answers.get("route")
+    visual_ans = resp.answers.get("needs_visual")
+    route_str = (
+        f"{route_ans.choice} (conf={route_ans.confidence:.3f})"
+        if route_ans is not None and hasattr(route_ans, "choice")
+        else str(route_ans)
+    )
+    visual_str = (
+        f"p={visual_ans.noul:.3f}"
+        if visual_ans is not None and hasattr(visual_ans, "noul")
+        else str(visual_ans)
+    )
     return TestResult(
         name=cfg.prism_model,
         status="PASS",
         latency_ms=ms,
-        detail=(
-            f"route={route_ans.get('choice') or route_ans.get('top_option')} "
-            f"(conf={route_ans.get('confidence')}) | "
-            f"needs_visual={visual_ans.get('top_option')} ({visual_ans.get('noul')})"
-        ),
+        detail=f"route={route_str} | needs_visual({visual_str})",
     )
 
 
-def test_tts(cfg: TestConfig, out_audio_path: Path) -> TestResult:
+def test_tts(client: SarvamAI, cfg: TestConfig, out_audio_path: Path) -> TestResult:
     if cfg.skip_tts:
         return TestResult(
             name=cfg.tts_model,
             status="SKIP",
             detail="Skipped (TEXT_ONLY_DEV_MODE=true or --skip-tts)",
         )
-    url = f"{cfg.base_url}/text-to-speech"
-    payload: dict[str, Any] = {
-        "model": cfg.tts_model,
+    kwargs: dict[str, Any] = {
         "text": "Welcome to KathaMargin. Let us explore Scaled Dot-Product Attention together.",
         "language_code": cfg.language_code,
+        "model": cfg.tts_model,
         "output_audio_codec": "wav",
         "speech_sample_rate": 22050,
         "enable_preprocessing": True,
+        "enable_cached_responses": True,
     }
     if cfg.speaker_a:
-        payload["speaker"] = cfg.speaker_a
+        kwargs["speaker"] = cfg.speaker_a
 
-    data, ms = http_json("POST", url, cfg.auth_headers, payload, timeout=30.0)
-    audios = data.get("audios") or []
-    if not audios:
-        raise RuntimeError(f"TTS response missing 'audios': {str(data)[:300]}")
-    audio_bytes = base64.b64decode(audios[0])
+    t0 = time.perf_counter()
+    resp = client.text_to_speech.convert(**kwargs)
+    ms = (time.perf_counter() - t0) * 1000.0
+    if not resp.audios:
+        raise RuntimeError(f"TTS response missing 'audios': {resp}")
+    audio_bytes = base64.b64decode(resp.audios[0])
     out_audio_path.write_bytes(audio_bytes)
     return TestResult(
         name=cfg.tts_model,
@@ -436,7 +338,7 @@ def test_tts(cfg: TestConfig, out_audio_path: Path) -> TestResult:
     )
 
 
-def test_stt(cfg: TestConfig, fallback_wav: Path) -> TestResult:
+def test_stt(client: SarvamAI, cfg: TestConfig, fallback_wav: Path) -> TestResult:
     target = cfg.audio_path if cfg.audio_path else fallback_wav
     if not target.exists():
         return TestResult(
@@ -445,28 +347,27 @@ def test_stt(cfg: TestConfig, fallback_wav: Path) -> TestResult:
             detail="No audio file available (pass --audio clip.wav or run without --skip-tts)",
         )
     mime = mimetypes.guess_type(str(target))[0] or "audio/wav"
-    audio_bytes = target.read_bytes()
-    url = f"{cfg.base_url}/speech-to-text"
-    fields = [
-        ("model", cfg.stt_model),
-        ("mode", "codemix"),
-        ("keyterms", json.dumps(["KathaMargin", "Scaled Dot-Product Attention", "Transformer"])),
-    ]
-    files = [("file", target.name, audio_bytes, mime)]
-    data, ms = http_multipart(url, cfg.auth_headers, fields, files, timeout=45.0)
-    transcript = data.get("transcript") or ""
+    t0 = time.perf_counter()
+    with target.open("rb") as fh:
+        resp = client.speech_to_text.transcribe(
+            file=(target.name, fh, mime),
+            model=cfg.stt_model,
+            mode="codemix",
+            keyterms=["KathaMargin", "Scaled Dot-Product Attention", "Transformer"],
+        )
+    ms = (time.perf_counter() - t0) * 1000.0
     return TestResult(
         name=cfg.stt_model,
         status="PASS",
         latency_ms=ms,
         detail=(
-            f"lang={data.get('language_code')} (p={data.get('language_probability')}) | "
-            f"transcript='{preview(transcript, 140)}'"
+            f"lang={resp.language_code} (p={resp.language_probability}) | "
+            f"transcript='{preview(resp.transcript, 140)}'"
         ),
     )
 
 
-def test_vision(cfg: TestConfig) -> TestResult:
+def test_vision(client: SarvamAI, cfg: TestConfig) -> TestResult:
     if cfg.doc_path is not None:
         doc_file = cfg.doc_path
         if not doc_file.exists():
@@ -475,43 +376,41 @@ def test_vision(cfg: TestConfig) -> TestResult:
         doc_file = build_sample_pdf(cfg.out_dir / "sample_paper.pdf")
 
     mime = mimetypes.guess_type(str(doc_file))[0] or "application/pdf"
-    file_bytes = doc_file.read_bytes()
-
-    parse_url = f"{cfg.base_url}/doc-ai/v1/job/parse"
-    fields = [
-        ("language", cfg.language_code),
-        ("output_format", "md"),
-        ("content_type", "printed"),
-    ]
-    files = [("file", doc_file.name, file_bytes, mime)]
     t_total = time.perf_counter()
-    job, submit_ms = http_multipart(parse_url, cfg.auth_headers, fields, files, timeout=60.0)
-    job_id = job.get("job_id")
-    if not job_id:
-        raise RuntimeError(f"Vision parse response missing 'job_id': {str(job)[:300]}")
+    with doc_file.open("rb") as fh:
+        job = client.doc_ai.parse(
+            file=[(doc_file.name, fh, mime)],
+            language=cfg.language_code,
+            output_format="md",
+            content_type="printed",
+            model=cfg.vision_model,
+        )
+    submit_ms = (time.perf_counter() - t_total) * 1000.0
+    job_id = job.job_id
+    status = str(job.status or "pending").lower()
 
-    status_url = f"{cfg.base_url}/doc-ai/v1/job/{job_id}/status"
-    status = job.get("status", "pending")
     deadline = time.time() + 90.0
     while status not in {"completed", "partially_completed", "failed", "error"}:
         if time.time() >= deadline:
             raise TimeoutError(f"Vision job {job_id} timed out in state '{status}'")
         time.sleep(2.0)
-        st_data, _ = http_json("GET", status_url, cfg.auth_headers, timeout=20.0)
-        status = str(st_data.get("status", "")).lower()
+        st = client.doc_ai.get_status(job_id)
+        status = str(st.status or "").lower()
 
     if status not in {"completed", "partially_completed"}:
         raise RuntimeError(f"Vision job {job_id} ended with status '{status}'")
 
-    dl_meta_url = f"{cfg.base_url}/doc-ai/v1/job/{job_id}/download-url"
-    dl_meta, _ = http_json("GET", dl_meta_url, cfg.auth_headers, timeout=20.0)
-    presigned_url = dl_meta.get("url")
-    if not presigned_url:
-        raise RuntimeError(f"Download metadata missing 'url': {str(dl_meta)[:300]}")
-    dl_headers = dl_meta.get("headers") or {}
-    payload_bytes, _ = http_bytes(
-        dl_meta.get("method", "GET"), presigned_url, headers=dl_headers, timeout=60.0
+    dl = client.doc_ai.get_download_url(job_id)
+    dl_headers = dict(dl.headers or {})
+    dl_resp = httpx.request(
+        dl.method or "GET",
+        dl.url,
+        headers=dl_headers,
+        timeout=60.0,
+        follow_redirects=True,
     )
+    dl_resp.raise_for_status()
+    payload_bytes = dl_resp.content
 
     vision_dir = cfg.out_dir / "vision_parsed"
     vision_dir.mkdir(parents=True, exist_ok=True)
@@ -544,16 +443,13 @@ def test_vision(cfg: TestConfig) -> TestResult:
 # ---------------------------------------------------------------------------
 # CLI entrypoint
 # ---------------------------------------------------------------------------
-ALL_KEYS = ["105b", "conv", "prism", "tts", "stt", "vision"]
-
-
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Smoke-test all Sarvam AI APIs needed by KathaMargin."
+        description="Smoke-test all Sarvam AI APIs needed by KathaMargin using the official sarvamai SDK."
     )
     p.add_argument(
         "--only",
-        help="Comma-separated subset to run: 105b,conv,prism,tts,stt,vision",
+        help="Comma-separated subset to run: models,105b,conv,prism,tts,stt,vision",
     )
     p.add_argument("--all", action="store_true", help="Include Vision parse test too")
     p.add_argument(
@@ -590,7 +486,6 @@ def main() -> int:
 
     cfg = TestConfig(
         api_key=api_key,
-        base_url=os.environ.get("SARVAM_BASE_URL", "https://api.sarvam.ai").rstrip("/"),
         llm_model=os.environ.get("SARVAM_LLM_MODEL", "sarvam-105b"),
         conv_model=os.environ.get("SARVAM_CONV_MODEL", "sarvam-105b-conversations"),
         prism_model=os.environ.get("SARVAM_PRISM_MODEL", "sarvam-prism"),
@@ -614,28 +509,32 @@ def main() -> int:
             print(f"ERROR: Unknown test key(s): {invalid}. Valid: {ALL_KEYS}", file=sys.stderr)
             return 2
     else:
-        selected = ["105b", "conv", "prism", "tts", "stt"]
+        selected = ["models", "105b", "conv", "prism", "tts", "stt"]
         if args.all or args.with_vision or args.doc is not None:
             selected.append("vision")
 
+    client = SarvamAI(api_subscription_key=cfg.api_key)
     wav_path = out_dir / "bulbul_test.wav"
     runners = {
-        "105b": lambda: test_105b(cfg),
-        "conv": lambda: test_conversations(cfg),
-        "prism": lambda: test_prism(cfg),
-        "tts": lambda: test_tts(cfg, wav_path),
-        "stt": lambda: test_stt(cfg, wav_path),
-        "vision": lambda: test_vision(cfg),
+        "models": lambda: test_models(client, cfg),
+        "105b": lambda: test_105b(client, cfg),
+        "conv": lambda: test_conversations(client, cfg),
+        "prism": lambda: test_prism(client, cfg),
+        "tts": lambda: test_tts(client, cfg, wav_path),
+        "stt": lambda: test_stt(client, cfg, wav_path),
+        "vision": lambda: test_vision(client, cfg),
     }
 
-    print(f"KathaMargin Sarvam API Test — Base URL: {cfg.base_url}")
-    print(f"Selected: {', '.join(selected)} | Outputs: {out_dir}\n")
+    print(f"KathaMargin Sarvam API Test (official sarvamai SDK) — Outputs: {out_dir}")
+    print(f"Selected: {', '.join(selected)}\n")
 
     results: list[TestResult] = []
     for key in selected:
         print(f"-> Running [{key}] ...", end=" ", flush=True)
         try:
             res = runners[key]()
+        except ApiError as exc:
+            res = TestResult(name=key, status="FAIL", detail=format_api_error(exc))
         except Exception as exc:  # noqa: BLE001
             res = TestResult(name=key, status="FAIL", detail=str(exc))
         results.append(res)

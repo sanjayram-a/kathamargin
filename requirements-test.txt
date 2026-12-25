@@ -1,5 +1,6 @@
-# Core test script (test_sarvam_api.py) uses only Python 3.12+ standard library.
-# Optional packages for building the KathaMargin Python backend later:
-sarvamai>=0.1.0
-httpx>=0.27.0
+# Official Sarvam AI Python SDK (PyPI)
+sarvamai>=0.1.52
+# Environment loading
 python-dotenv>=1.0.0
+# Downloading presigned Document AI output archives
+httpx>=0.27.0

@@ -102,11 +102,22 @@ Should we build KathaMargin with **Next.js (TypeScript)** full-stack or **React 
 
 ## Quick Start: Test All Sarvam APIs
 
-The included smoke test script [`test_sarvam_api.py`](./test_sarvam_api.py) uses **only the Python 3.12+ standard library** (no `pip install` needed) and verifies all 6 models KathaMargin depends on.
+The smoke test script [`test_sarvam_api.py`](./test_sarvam_api.py) uses the **official [`sarvamai`](https://pypi.org/project/sarvamai/) PyPI SDK** (`>=0.1.52`) to verify every Sarvam API KathaMargin depends on:
 
-### 1. Configure `.env`
+- `client.chat_completion.list_models_v2()` *(free auth/connectivity check)*
+- `client.chat.completions_v2(...)` *(for `sarvam-105b` + `session_affinity` caching & `sarvam-105b-conversations`)*
+- `client.decisions.create(...)` *(for `sarvam-prism` calibrated routing)*
+- `client.text_to_speech.convert(...)` *(for `bulbul:v4-flash` with `enable_cached_responses=True`)*
+- `client.speech_to_text.transcribe(...)` *(for `saaras:v4` codemix + `keyterms`)*
+- `client.doc_ai.parse(...)` / `get_status(...)` / `get_download_url(...)` *(for `sarvam-vision-v1`)*
+
+### 1. Install official SDK & configure `.env`
 
 ```powershell
+# Using the project virtual environment (recommended)
+.\.venv\Scripts\activate
+pip install -r requirements-test.txt
+
 copy .env.example .env
 # Edit .env and paste your SARVAM_API_KEY
 ```
@@ -114,9 +125,12 @@ copy .env.example .env
 ### 2. Run the API tests
 
 ```powershell
-# Core 5 APIs: sarvam-105b, sarvam-105b-conversations, sarvam-prism, bulbul:v4-flash, saaras:v4
+# Core tests: models, sarvam-105b, sarvam-105b-conversations, sarvam-prism, bulbul:v4-flash, saaras:v4
 # (Reuses Bulbul's generated WAV to round-trip test Saaras v4 STT automatically!)
 python test_sarvam_api.py
+
+# Free auth check only
+python test_sarvam_api.py --only models
 
 # Also test Sarvam Vision Parse (generates a tiny 1-page sample PDF — ~Rs 0.50)
 python test_sarvam_api.py --with-vision
@@ -124,7 +138,7 @@ python test_sarvam_api.py --with-vision
 # Parse your own PDF or book-page image
 python test_sarvam_api.py --only vision --doc path/to/page1.pdf
 
-# Test prompt caching (sends 2nd turn with matching x-session-affinity + prefix)
+# Test prompt caching (sends 2nd turn with matching session_affinity + prefix)
 python test_sarvam_api.py --only 105b --test-cache
 
 # Save TTS credits while checking LLM + Prism routing
@@ -135,12 +149,6 @@ python test_sarvam_api.py --only stt --audio path/to/voice.wav
 ```
 
 Test artifacts (`bulbul_test.wav`, `vision_parsed/`, `last_results.json`) are saved to `test_outputs/` (gitignored).
-
-### Optional Backend Dependencies (When Building the App)
-
-```powershell
-pip install -r requirements-test.txt
-```
 
 ---
 
